@@ -13,7 +13,7 @@ Requests need the header  X-API-Key: <SENTIMENT_API_KEY>  (SENTIMENT_API_KEY).
 
 Uses INT8 stored weights and NumPy FP32 computation, no PyTorch runtime.
 """
-import argparse, hmac, json, os, threading
+import argparse, hmac, json, os, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 os.environ["OPENBLAS_NUM_THREADS"] = os.getenv("MODEL_THREADS", "1")
@@ -76,10 +76,13 @@ def probs(cleaned):
         for i, flag in zip(idx, hf):
             if flag: reasons[i] = "hinglish"
         idx = [i for i in idx if reasons[i] is None]
+    # Tokenize once, sort by actual token length to reduce padding, and restore order.
+    encoded = {i: model.tokenizer.encode(cleaned[i], args.max_len) for i in idx}
+    idx.sort(key=lambda i: len(encoded[i]))
     for s in range(0, len(idx), args.batch):
         chunk = idx[s:s + args.batch]
         with lock:
-            p = model.probabilities([cleaned[i] for i in chunk], args.max_len).tolist()
+            p = model.probabilities_ids([encoded[i] for i in chunk]).tolist()
         for i, v in zip(chunk, p):
             out[i] = v
     return out, reasons
@@ -176,12 +179,14 @@ class H(BaseHTTPRequestHandler):
                 return self.send(400, {"error": f"'{field}' must be a list of up to {MAX_ITEMS} strings"})
             if not request_lock.acquire(timeout=30):
                 return self.send(503, {"error": "Model busy; retry shortly"})
+            started = time.monotonic()
             try:
                 if self.path == "/predict_batch":
                     self.send(200, {"results": predict_batch(items)})
                 else:
                     self.send(200, {"results": predict(items)} if field == "texts" else analyze(items))
             finally:
+                print(f"inference route={self.path} items={len(items)} seconds={time.monotonic()-started:.2f}", flush=True)
                 request_lock.release()
         except Exception as e:                      # never crash the server on a bad request
             print("error:", repr(e), flush=True)
